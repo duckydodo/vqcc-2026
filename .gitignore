@@ -1,7 +1,13 @@
 .venv/
-data/raw/
+data/
+verifiers/
+target/
+*.kmb
+*.kmx
+*.npz
+*.zip
 __pycache__/
 .pytest_cache/
+.ipynb_checkpoints/
 .env
 .env.*
-*.zip
