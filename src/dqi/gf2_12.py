@@ -362,6 +362,193 @@ def gf_mul_xor(
 
 
 # ---------------------------------------------------------------------------
+# 42-CCX GF(2^12) = GF(8)^4 Toom-7 Multiplier (0 ancillas)
+# ---------------------------------------------------------------------------
+
+def _gf8_mul_int(x: int, y: int) -> int:
+    r = 0
+    for i in range(3):
+        if (y >> i) & 1:
+            r ^= x << i
+    if r & 8:
+        r ^= 8 ^ 3
+    if r & 16:
+        r ^= 16 ^ 6
+    return r
+
+
+def _gf8_inv_int(x: int) -> int:
+    if x == 0:
+        return 0
+    return next(y for y in range(1, 8) if _gf8_mul_int(x, y) == 1)
+
+
+def _gf8_mat3(c: int) -> np.ndarray:
+    return np.array(
+        [[(_gf8_mul_int(c, 1 << col) >> row) & 1 for col in range(3)] for row in range(3)],
+        dtype=np.uint8,
+    )
+
+
+def _build_gf8_tower_tables():
+    gf12 = km.GF2Field(12)
+    p, w = _TOWER_P, _TOWER_U
+    p2 = gf12.square(p)
+    w2 = gf12.square(w)
+    w3 = gf12.mul(w2, w)
+    gf8_basis = [1, p, p2]
+    basis_gf8 = [gf12.mul(b, wk) for wk in (1, w, w2, w3) for b in gf8_basis]
+    to_km_gf8 = np.array([[(b >> i) & 1 for b in basis_gf8] for i in range(12)], dtype=np.uint8)
+    to_gf8 = _inv_gf2(to_km_gf8)
+    gf8_to_tw = (TO_TOWER_MATRIX @ to_km_gf8) & 1
+    tw_to_gf8 = _inv_gf2(gf8_to_tw)
+
+    # 7-point Toom-7 over GF(8)[z] / (z^4 + z + 1)
+    pts = [0, 1, 2, 4, 3, 6]
+    V = [[0] * 7 for _ in range(7)]
+    for r_i, pt in enumerate(pts):
+        pw = 1
+        for c_j in range(7):
+            V[r_i][c_j] = pw
+            pw = _gf8_mul_int(pw, pt)
+    V[6][6] = 1
+    aug = [V[i][:] + [1 if i == j else 0 for j in range(7)] for i in range(7)]
+    for col in range(7):
+        piv = next(r for r in range(col, 7) if aug[r][col] != 0)
+        aug[col], aug[piv] = aug[piv], aug[col]
+        invp = _gf8_inv_int(aug[col][col])
+        aug[col] = [_gf8_mul_int(x, invp) for x in aug[col]]
+        for r in range(7):
+            if r != col and aug[r][col] != 0:
+                fac = aug[r][col]
+                aug[r] = [aug[r][j] ^ _gf8_mul_int(fac, aug[col][j]) for j in range(14)]
+    Vinv = [row[7:] for row in aug]
+    R = [
+        [1, 0, 0, 0, 1, 0, 0],
+        [0, 1, 0, 0, 1, 1, 0],
+        [0, 0, 1, 0, 0, 1, 1],
+        [0, 0, 0, 1, 0, 0, 1],
+    ]
+    W = [[0] * 7 for _ in range(4)]
+    for i in range(4):
+        for j in range(7):
+            s = 0
+            for k in range(7):
+                s ^= _gf8_mul_int(R[i][k], Vinv[k][j])
+            W[i][j] = s
+
+    m_in_list, l_out_inv_list, idx_list = [], [], []
+    for k in range(7):
+        ev = (
+            [1, pts[k], _gf8_mul_int(pts[k], pts[k]), _gf8_mul_int(pts[k], _gf8_mul_int(pts[k], pts[k]))]
+            if k < 6
+            else [0, 0, 0, 1]
+        )
+        wk = [W[i][k] for i in range(4)]
+        i_in = next(i for i, v in enumerate(ev) if v != 0)
+        M_in = np.eye(12, dtype=np.uint8)
+        for j in range(4):
+            M_in[3 * i_in : 3 * i_in + 3, 3 * j : 3 * j + 3] = _gf8_mat3(ev[j])
+        i_out = next(i for i, v in enumerate(wk) if v != 0)
+        L_out = np.eye(12, dtype=np.uint8)
+        for i in range(4):
+            L_out[3 * i : 3 * i + 3, 3 * i_out : 3 * i_out + 3] = _gf8_mat3(wk[i])
+        m_in_list.append(M_in)
+        l_out_inv_list.append(_inv_gf2(L_out))
+        idx_list.append((i_in, i_out))
+
+    # Compose consecutive linear transitions: I -> M_0 -> M_1 -> ... -> M_6 -> I
+    trans_in = [_compile_linear_ops(m_in_list[0])]
+    trans_out = [_compile_linear_ops(l_out_inv_list[0])]
+    for k in range(6):
+        t_in = (m_in_list[k + 1] @ _inv_gf2(m_in_list[k])) & 1
+        t_out = (l_out_inv_list[k + 1] @ _inv_gf2(l_out_inv_list[k])) & 1
+        trans_in.append(_compile_linear_ops(t_in))
+        trans_out.append(_compile_linear_ops(t_out))
+    trans_in.append(_compile_linear_ops(_inv_gf2(m_in_list[6])))
+    trans_out.append(_compile_linear_ops(_inv_gf2(l_out_inv_list[6])))
+
+    return (
+        _compile_linear_ops(to_gf8),
+        _compile_linear_ops(to_km_gf8),
+        _compile_linear_ops(gf8_to_tw),
+        _compile_linear_ops(tw_to_gf8),
+        idx_list,
+        trans_in,
+        trans_out,
+    )
+
+
+(
+    _OPS_TO_GF8,
+    _OPS_GF8_TO_KM,
+    _OPS_GF8_TO_TW,
+    _OPS_TW_TO_GF8,
+    _TOOM7_IDXS,
+    _TOOM7_TRANS_IN,
+    _TOOM7_TRANS_OUT,
+) = _build_gf8_tower_tables()
+
+
+def std_to_gf8_tower(builder: km.CircuitBuilder, wires: Sequence) -> None:
+    """In-place basis change: kickmix standard basis -> GF(8)^4 tower basis (0 Toffolis)."""
+    _apply_linear_ops(builder, wires, _OPS_TO_GF8)
+
+
+def gf8_tower_to_std(builder: km.CircuitBuilder, wires: Sequence) -> None:
+    """In-place basis change: GF(8)^4 tower basis -> kickmix standard basis (0 Toffolis)."""
+    _apply_linear_ops(builder, wires, _OPS_GF8_TO_KM)
+
+
+def gf8_to_tower(builder: km.CircuitBuilder, wires: Sequence) -> None:
+    """In-place basis change: GF(8)^4 tower basis -> GF((2^6)^2) tower basis (0 Toffolis)."""
+    _apply_linear_ops(builder, wires, _OPS_GF8_TO_TW)
+
+
+def tower_to_gf8(builder: km.CircuitBuilder, wires: Sequence) -> None:
+    """In-place basis change: GF((2^6)^2) tower basis -> GF(8)^4 tower basis (0 Toffolis)."""
+    _apply_linear_ops(builder, wires, _OPS_TW_TO_GF8)
+
+
+def gf_mul_xor_42(
+    builder: km.CircuitBuilder,
+    a: Sequence,
+    b: Sequence,
+    target: Sequence,
+    *,
+    in_gf8_basis: bool = False,
+) -> None:
+    """Compute target ^= a * b in GF(2^12) using 42 CCX and 0 ancillas via Toom-7 over GF(8)^4."""
+    if len(a) != 12 or len(b) != 12 or len(target) != 12:
+        raise ValueError("GF(2^12) registers must all have length 12.")
+
+    if not in_gf8_basis:
+        std_to_gf8_tower(builder, a)
+        std_to_gf8_tower(builder, b)
+        std_to_gf8_tower(builder, target)
+
+    for k in range(7):
+        _apply_linear_ops(builder, a, _TOOM7_TRANS_IN[k])
+        _apply_linear_ops(builder, b, _TOOM7_TRANS_IN[k])
+        _apply_linear_ops(builder, target, _TOOM7_TRANS_OUT[k])
+        i_in, i_out = _TOOM7_IDXS[k]
+        _gf3_mul_xor(
+            builder,
+            a[3 * i_in : 3 * i_in + 3],
+            b[3 * i_in : 3 * i_in + 3],
+            target[3 * i_out : 3 * i_out + 3],
+        )
+    _apply_linear_ops(builder, a, _TOOM7_TRANS_IN[7])
+    _apply_linear_ops(builder, b, _TOOM7_TRANS_IN[7])
+    _apply_linear_ops(builder, target, _TOOM7_TRANS_OUT[7])
+
+    if not in_gf8_basis:
+        gf8_tower_to_std(builder, a)
+        gf8_tower_to_std(builder, b)
+        gf8_tower_to_std(builder, target)
+
+
+# ---------------------------------------------------------------------------
 # Precomputed classical GF(2^6) -> GF(2^3) quadratic expressions & HMR ops
 # ---------------------------------------------------------------------------
 
@@ -523,6 +710,7 @@ def gf_inv_with_hmr(
     target: Sequence,
     *,
     in_tower_basis: bool = False,
+    in_gf8_basis: bool = False,
 ) -> None:
     """Compute target ^= x^(-1) (with 0^-1 = 0) in GF(2^12) using 66 CCX, 18 scratch qubits, 1 HMR bit.
 
@@ -532,7 +720,10 @@ def gf_inv_with_hmr(
     if len(x) != 12 or len(target) != 12:
         raise ValueError("GF(2^12) registers must have length 12.")
 
-    if not in_tower_basis:
+    if in_gf8_basis:
+        gf8_to_tower(builder, x)
+        gf8_to_tower(builder, target)
+    elif not in_tower_basis:
         std_to_tower(builder, x)
         std_to_tower(builder, target)
 
@@ -633,7 +824,10 @@ def gf_inv_with_hmr(
     builder.free(n3_reg)
     builder.free(n_reg)
 
-    if not in_tower_basis:
+    if in_gf8_basis:
+        tower_to_gf8(builder, x)
+        tower_to_gf8(builder, target)
+    elif not in_tower_basis:
         tower_to_std(builder, x)
         tower_to_std(builder, target)
 
