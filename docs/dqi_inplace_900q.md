@@ -75,14 +75,34 @@ Can Bennett tree-pebbling trade extra Toffoli gates $T$ for qubits $Q \le 1,000$
 
 ### `(Q, T)` Architecture Comparison
 
-| Architecture | Qubits $Q$ | Toffolis $T$ | $\epsilon$ (512 shots / proj.) | Estimated Score $R \cdot Q^2 \cdot T$ | Status |
+| Architecture | Qubits $Q$ | Toffolis $T$ | $\epsilon$ (empirical / proj.) | Estimated Score $R \cdot Q^2 \cdot T$ | Status |
 |---|---:|---:|---:|---:|---|
 | Official baseline (`dqi.kmb`) | $1,893$ | $5,725,461$ | $0\%$ | $2.444 \times 10^{13}$ | Verified baseline |
-| **Compact Packed EEA + Toom-7 + Split-Tower Forney (`src/dqi/build_eea.py`)** | **$1,795$** | **$872,616$** | **$0 / 512$ ($0\%$)** | **$3.349 \times 10^{12}$** | **Verified (`7.30x` cut)** |
-| Tighter-halt/word-packed EEA (future Milestone 3C target) | $\sim 1,700\text{–}1,740$ | $\sim 780\text{k–}850\text{k}$ | $\le 0.04\%$ | $\sim 2.7 \times 10^{12}$ | Viable |
-| Overwrite-$S$ BM + $\omega/\sigma$ reconstruction | $\sim 1,260\text{–}1,450$ | $\sim 1.2\text{M–}2.5\text{M}$ | $\le 0.05\%$ | $\sim 2.3\text{–}6.2 \times 10^{12}$ | High complexity |
-| Sub-$1,000$Q ($\le 160$ ancillas) | $\le 1,000$ | Exponential / $\gg 10^7$ | $> 11.9\%$ if truncated | Infeasible | Rejected |
+| **Compact Packed EEA + Toom-7 + Split-Tower Forney (`src/dqi/build_eea.py`)** | **$1,795$** | **$872,616$** | **$4/10{,}000$ ($0.04\%$)** | **$3.648 \times 10^{12}$** | **Verified (`6.70x` cut)** |
+| In-place diagonal-frontier `q-d` + 6 Pascal-shift anchors (`src/dqi/inplace_900q_proto.py`) | $909$ | $\sim 1.58 \times 10^9$ | $0.6\%\text{–}1.0\%$ ($H_k^{(0)}$ floor) | $\sim 1.3 \times 10^{15}$ | Prototyped (`<=920Q`, $T$-bound) |
+| Overwrite-$S$ BM / Hankel-Schur (`>= 1,260Q`) | $\sim 1,260\text{–}1,450$ | $\sim 1.2\text{M–}2.5\text{M}$ | $\le 0.05\%$ | $\sim 2.3\text{–}6.2 \times 10^{12}$ | High complexity |
+| Sub-$1,000$Q truncated ($t \le 33$) | $\le 1,000$ | — | $> 11.9\%$ | $\infty$ | Rejected |
 
 ## 5. Practical Path Forward
 
-Because `Q <= 1,000` is blocked by the `840`Q quantum input floor plus the `420`Q degree-35 locator cut, the optimal `Q^2 * T` strategy is pushing our verified **`(1,795Q, 872,616T)`** Ping-Pong EEA + Split-Tower Forney core toward **`~1,700Q`** (eliminating unused/redundant padding words around `reg_a[35]` / `reg_b[70..71]` / `inv` scratch overlap) and **`~750k–800k T`** (further trimming `step2_mul` / `srcz` / `Forney` Toffolis) in Milestone 3C.
+Because `Q <= 1,000` either incurs an exponential/re-sweep Toffoli penalty (`~1.58e9` T at `909Q`) or hits the `>= 1,260Q` non-overwriting algebraic cut, the optimal `Q^2 * T` strategy is refining our verified **`(1,795Q, 872,616T)`** Ping-Pong EEA + Split-Tower Forney core (e.g., setting `halt_start = 18` for `+1Q` / `+~1.8k T` to eliminate `t < 22` multi-event ancilla errors -> `~3.53e12`).
+
+---
+
+## 6. Milestone 3C Empirical Validation
+
+### 6.1 10,000-Shot Local Stress Test (`data/dqi_eea.kmb`)
+- **Command:** `src/dqi/fast_test.py data/dqi_eea.kmb --shots 10000 --batch-size 64`
+- **Results:** `num_qubits = 1,795`, `static_toffoli = mean_toffoli = 872,616`, `value_errors = 2`, `phase_errors = 2`, `empirical_error_rate = 0.0004` (`0.04%`), `projected_eps_plus_102k = 0.001855`, `projected_repetition_factor = 1.2975`, `estimated_score = 3,648,130,600,684` (`3.648e12`), runtime `96.96s`, peak RSS `892,536 KB` (`871.6 MB`).
+- **Failure breakdown:**
+  - **`value_errors = 2` (shots `9003`, `9590`):** Both have $t < 22$ ($t = 21$ and $t = 20$), causing multi-event (`srcz + q1z`) collisions before `halt_start = 22` and leaving dirty ancillas. Setting `halt_start = 18` (`P(t <= 17) = 7.7e-7`) requires `+1` qubit for 5-bit `halt_r` (`Q = 1,796`) and `+~1,800` Toffolis (`T ~ 874.4k`), eliminating `t < 22` value errors for a projected score of `~3.53e12`.
+  - **`phase_errors = 2`:** Soft phase errors from $t = 35$ combined with a `srcz` shift (`d_tot = 36 > 35`, exceeding the `36`-word `sigma_wires` buffer) with `0` dirty ancillas.
+
+### 6.2 In-Place `909Q` Diagonal-Frontier `q-d` + Pascal-Shift Prototype (`src/dqi/inplace_900q_proto.py`)
+- **Qubit budget (`909Q <= 920Q`):** `840Q` (`A[0..69]`) + `60Q` (`5` scratch words) + `9Q` (`6`-bit `t_term` + `3`-bit anchor selector).
+- **2,000-shot survival & reversibility:**
+  - Diagonal-frontier `q-d` (`1` anchor, `a = 0`): **`57.60%`** (`1,152 / 2,000`).
+  - Diagonal-frontier `q-d` (`6` Pascal-shift anchors, `a in {0..5}`): **`99.40%`** (`1,988 / 2,000`), with **`0` reverse errors** (including $t < 35$ termination at $e_t = 0$).
+  - Top-row `q-d` (`1` anchor vs. `6` anchors): **`74.05%`** vs. **`99.00%`** (`20 / 2,000` failures, **`20 / 20` due to $H_m^{(0)} = 0$ Hankel minor invariance** across all Pascal shifts).
+  - Scalar 4-word C-fraction Forney phase check (`200` surviving shots across all `6` anchors): **`0 / 200` phase errors**.
+- **Toffoli bottleneck:** Because `D_{69}` holds the anti-diagonal rather than polynomial $(\sigma, \omega)$, evaluating `4,095` Forney positions in `<= 920Q` without a second `70`-word register requires re-running the `~188,370`-Toffoli `q-d` sweep per Chien step (`~1.58e9` Toffolis total), confirming why `(1,795Q, 872k T)` dominates `Q^2 * T`.
