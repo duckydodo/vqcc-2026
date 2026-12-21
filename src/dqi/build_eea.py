@@ -522,30 +522,18 @@ def _eea_forward(
                 builder.free(shift2)
 
             if r == 1:
-                r0_srcz = builder.alloc_qubits(1)[0]
-                _ev1 = builder.alloc_qubits(1)[0]
-                _is_equal_const(builder, ev_r, 1, _ev1)
-                builder.ccx(_ev1, ev_type, r0_srcz)
-                _is_equal_const(builder, ev_r, 1, _ev1)
-                builder.free(_ev1)
                 d1 = builder.alloc_qubits(1)[0]
                 d3 = builder.alloc_qubits(1)[0]
                 d2 = builder.alloc_qubits(1)[0]
                 builder.cx(is_q1z, d1)
-                builder.cx(r0_srcz, d3)
                 builder.cx(was_srcz, d3)
                 builder.x(d2); builder.cx(d1, d2); builder.cx(d3, d2)
                 builder.cx(d1, tgt[71 - 1][0])
                 builder.cx(d2, tgt[71 - 2][0])
                 builder.cx(d3, tgt[71 - 3][0])
                 builder.x(d2); builder.cx(d1, d2); builder.cx(d3, d2)
-                builder.cx(was_srcz, d3); builder.cx(r0_srcz, d3); builder.cx(is_q1z, d1)
+                builder.cx(was_srcz, d3); builder.cx(is_q1z, d1)
                 builder.free(d2); builder.free(d3); builder.free(d1)
-                _ev1 = builder.alloc_qubits(1)[0]
-                _is_equal_const(builder, ev_r, 1, _ev1)
-                builder.ccx(_ev1, ev_type, r0_srcz)
-                _is_equal_const(builder, ev_r, 1, _ev1)
-                builder.free(_ev1); builder.free(r0_srcz)
 
             if r < 34:
                 ev_eq = builder.alloc_qubits(1)[0]
@@ -726,30 +714,18 @@ def _eea_reverse(
                 builder.free(ev_eq)
 
             if r == 1:
-                r0_srcz = builder.alloc_qubits(1)[0]
-                _ev1 = builder.alloc_qubits(1)[0]
-                _is_equal_const(builder, ev_r, 1, _ev1)
-                builder.ccx(_ev1, ev_type, r0_srcz)
-                _is_equal_const(builder, ev_r, 1, _ev1)
-                builder.free(_ev1)
                 d1 = builder.alloc_qubits(1)[0]
                 d3 = builder.alloc_qubits(1)[0]
                 d2 = builder.alloc_qubits(1)[0]
                 builder.cx(is_q1z, d1)
-                builder.cx(r0_srcz, d3)
                 builder.cx(was_srcz, d3)
                 builder.x(d2); builder.cx(d1, d2); builder.cx(d3, d2)
                 builder.cx(d1, tgt[71 - 1][0])
                 builder.cx(d2, tgt[71 - 2][0])
                 builder.cx(d3, tgt[71 - 3][0])
                 builder.x(d2); builder.cx(d1, d2); builder.cx(d3, d2)
-                builder.cx(was_srcz, d3); builder.cx(r0_srcz, d3); builder.cx(is_q1z, d1)
+                builder.cx(was_srcz, d3); builder.cx(is_q1z, d1)
                 builder.free(d2); builder.free(d3); builder.free(d1)
-                _ev1 = builder.alloc_qubits(1)[0]
-                _is_equal_const(builder, ev_r, 1, _ev1)
-                builder.ccx(_ev1, ev_type, r0_srcz)
-                _is_equal_const(builder, ev_r, 1, _ev1)
-                builder.free(_ev1); builder.free(r0_srcz)
 
             if r >= 2:
                 shift2 = builder.alloc_qubits(1)[0]
