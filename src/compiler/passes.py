@@ -300,6 +300,14 @@ def peephole_cancel(ir: KickmixIR, *, max_passes: int = 3) -> KickmixIR:
             for q in sorted(list(pending.keys())):
                 flush_qubit(q)
 
+        def flush_cond_bit(bit_idx: int) -> None:
+            if bit_idx < 0:
+                return
+            for q in list(pending.keys()):
+                (c_tup, bc_saved), _ = pending[q]
+                if bc_saved == bit_idx or bit_idx in c_tup:
+                    flush_qubit(q)
+
         for inst in insts:
             op, qs, bt, bc, zp, ti = inst
             base = op & 0x7F
@@ -313,6 +321,10 @@ def peephole_cancel(ir: KickmixIR, *, max_passes: int = 3) -> KickmixIR:
                 flush_all()
                 if cond_stack:
                     cond_stack.pop()
+                fused_insts.append(inst)
+                continue
+            if base in (OP_BIT_STORE0, OP_BIT_STORE1, OP_BIT_INVERT):
+                flush_cond_bit(bt)
                 fused_insts.append(inst)
                 continue
             if base in (OP_Z, OP_Z_POW):
@@ -330,6 +342,8 @@ def peephole_cancel(ir: KickmixIR, *, max_passes: int = 3) -> KickmixIR:
                     changed = True
                 continue
 
+            if base == OP_HMR:
+                flush_cond_bit(bt)
             if qs:
                 comm_qs = set(_diagonal_commuting_qubits(base, qs))
                 for q in qs:
@@ -347,6 +361,16 @@ def peephole_cancel(ir: KickmixIR, *, max_passes: int = 3) -> KickmixIR:
         c_stack: list[int] = []
         sig_at: list[tuple[tuple[int, ...], int]] = []
         push_stack: list[int] = []
+
+        def clear_cond_bit(bit_idx: int) -> None:
+            if bit_idx < 0:
+                return
+            for q in list(last_on_q.keys()):
+                lst = last_on_q[q]
+                if lst:
+                    c_tup, bc_saved = sig_at[lst[-1]]
+                    if bc_saved == bit_idx or bit_idx in c_tup:
+                        last_on_q[q] = []
 
         for idx, inst in enumerate(fused_insts):
             op, qs, bt, bc, zp, ti = inst
@@ -368,9 +392,14 @@ def peephole_cancel(ir: KickmixIR, *, max_passes: int = 3) -> KickmixIR:
                         alive[idx] = False
                         changed = True
                 continue
-            if base == OP_NEG or base == OP_INFO_TAG or base in (OP_BIT_STORE0, OP_BIT_STORE1, OP_BIT_INVERT):
-                # Classical bit writes break cancellation across condition stack if needed; keep simple
+            if base == OP_NEG or base == OP_INFO_TAG:
                 continue
+            if base in (OP_BIT_STORE0, OP_BIT_STORE1, OP_BIT_INVERT):
+                clear_cond_bit(bt)
+                continue
+
+            if base == OP_HMR:
+                clear_cond_bit(bt)
 
             # Check if every qubit in qs sees the exact same last alive op
             if base in self_inverse_bases and qs:
