@@ -175,6 +175,70 @@ def verify_full_domain(cfg: PolyConfig, table: np.ndarray, *, n_p: int = 10) -> 
     }
 
 
+def eval_row_truncated(
+    cfg: PolyConfig,
+    table: np.ndarray,
+    *,
+    bias_c0: int = 0,
+    bias_c1: int = 0,
+    n_p: int = 10,
+) -> dict[str, Any]:
+    """Exact row-by-row floor-truncation quantum model over ALL 3,133,452 domain inputs."""
+    width = 2 * n_p + 2
+    b = cfg.seg_bits
+    d = cfg.degree
+    wc = cfg.coef_bits
+    del_b = cfg.delta_bits
+    F = wc[0] + n_p
+    max_x = 3 * (2**n_p - 2) ** 2
+    xs = np.arange(1, max_x + 1, dtype=np.uint64)
+    xs64 = xs.astype(np.int64)
+    s = (width - (np.floor(np.log2(xs64)).astype(np.int64) + 1)) // 2
+    x_norm = xs64 << (2 * s)
+    shift_seg = (width - 2) - b
+    seg = (x_norm >> shift_seg) - (1 << b)
+    rem = x_norm & ((1 << shift_seg) - 1)
+    delta = rem >> (shift_seg - del_b) if shift_seg > del_b else rem << (del_b - shift_seg)
+
+    r = table[seg, d].copy()
+    for j in range(d - 1, -1, -1):
+        sh = (wc[j + 1] + b + del_b) - wc[j]
+        acc = table[seg, j].copy()
+        if j == 0 and bias_c0:
+            acc = np.clip(acc + bias_c0, 0, (1 << wc[0]) - 1)
+        if j == 1 and bias_c1:
+            acc = np.maximum(0, acc + bias_c1)
+        for m in range(1, del_b + 1):
+            dbit = (delta >> (del_b - m)) & 1
+            rsh = sh - (del_b - m)
+            term = (r >> rsh) if rsh >= 0 else (r << (-rsh))
+            acc -= dbit * term
+        r = acc
+
+    sq = np.sqrt(xs.astype(np.float64))
+    signed = ((r << s).astype(np.float64) * (2.0 ** (-F)) * sq - 1.0) / (2.0 ** (-24))
+    abs_err = np.abs(signed)
+    wi = int(np.argmax(abs_err))
+    return {
+        "signed_min": float(signed.min()),
+        "signed_max": float(signed.max()),
+        "worst_error_over_tolerance": float(abs_err[wi]),
+        "worst_x": int(xs[wi]),
+    }
+
+
+def optimize_bias(cfg: PolyConfig, table: np.ndarray, *, n_p: int = 10) -> dict[str, Any]:
+    """Find optimal constant integer bias_c0 compensating mean row-truncation error."""
+    raw = eval_row_truncated(cfg, table, bias_c0=0, n_p=n_p)
+    b0_est = -round(0.5 * (raw["signed_min"] + raw["signed_max"]) * (2.0 ** (-24)) * (2.0 ** cfg.coef_bits[0]))
+    best = {"bias_c0": 0, **raw}
+    for b0 in range(b0_est - 2, b0_est + 3):
+        cand = eval_row_truncated(cfg, table, bias_c0=b0, n_p=n_p)
+        if cand["worst_error_over_tolerance"] < best["worst_error_over_tolerance"]:
+            best = {"bias_c0": b0, **cand}
+    return {"raw": raw, "best": best}
+
+
 def search_configs(*, target_max_ratio: float = 0.85) -> list[dict[str, Any]]:
     """Sweep (d, K, bit_widths) over the full 3,133,452 domain and return sorted passing designs."""
     candidates = [
