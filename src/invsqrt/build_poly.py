@@ -250,12 +250,15 @@ def build_invsqrt_poly_circuit(
     *,
     mode: str = "cuccaro",
     staged_qrom: bool = True,
+    bias_c0: int = 0,
     n_p: int = 10,
 ) -> tuple[km.Circuit, dict[str, Any]]:
     """Build piecewise-polynomial invsqrt circuit and return (circuit, metadata)."""
     if cfg is None:
         cfg = PolyConfig(degree=2, seg_bits=6, delta_bits=14, coef_bits=(28, 22, 15))
-    table = build_table(cfg)
+    table = build_table(cfg).copy()
+    if bias_c0:
+        table[:, 0] = np.clip(table[:, 0] + bias_c0, 0, (1 << cfg.coef_bits[0]) - 1)
     model_info = verify_full_domain(cfg, table, n_p=n_p)
     if model_info["worst_error_over_tolerance"] >= 1.0:
         raise ValueError(f"Poly config fails domain error check: {model_info}")
@@ -428,6 +431,7 @@ def main() -> int:
     parser.add_argument("--delta-bits", type=int, default=14)
     parser.add_argument("--coef-bits", default="28,22,15")
     parser.add_argument("--mode", choices=("gidney", "cuccaro"), default="cuccaro")
+    parser.add_argument("--bias-c0", type=int, default=0)
     parser.add_argument("--no-staged-qrom", action="store_true")
     parser.add_argument("--verify-proxy", action="store_true")
     args = parser.parse_args()
@@ -436,7 +440,9 @@ def main() -> int:
     cfg = PolyConfig(degree=args.degree, seg_bits=args.seg_bits, delta_bits=args.delta_bits, coef_bits=wc)
 
     t0 = time.perf_counter()
-    circuit, meta = build_invsqrt_poly_circuit(cfg, mode=args.mode, staged_qrom=not args.no_staged_qrom)
+    circuit, meta = build_invsqrt_poly_circuit(
+        cfg, mode=args.mode, staged_qrom=not args.no_staged_qrom, bias_c0=args.bias_c0
+    )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     circuit.to_file(str(out_path), format="kmb")
