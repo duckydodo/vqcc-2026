@@ -40,7 +40,12 @@ import numpy as np  # noqa: E402
 
 from src.compiler.ir import KickmixIR  # noqa: E402
 from src.compiler.passes import compact_qubits, differential_fuzz_check, peephole_cancel  # noqa: E402
-from src.invsqrt.build_poly import _add_or_sub, _normalize_binary  # noqa: E402
+from src.invsqrt.build_poly import (  # noqa: E402
+    _add_or_sub,
+    _ctrl_cuccaro_iadd,
+    _ctrl_cuccaro_isub,
+    _normalize_binary,
+)
 from src.invsqrt.fast_proxy import run_fast_proxy  # noqa: E402
 from src.invsqrt.poly_design import PolyConfig, build_table  # noqa: E402
 
@@ -57,6 +62,18 @@ def _add_row_pool(
 ) -> None:
     if not terms:
         return
+    if mode == "ctrl_cuccaro":
+        idxs = [i for _, i in terms]
+        low = min(idxs)
+        high = max(idxs)
+        if len(idxs) == high - low + 1:
+            ordered = [q for q, _ in sorted(terms, key=lambda pair: pair[1])]
+            src_arr = km.array(ordered)
+            if subtract:
+                _ctrl_cuccaro_isub(bld, control, src_arr, target[low:], extra_clean=scratch)
+            else:
+                _ctrl_cuccaro_iadd(bld, control, src_arr, target[low:], extra_clean=scratch)
+            return
     sources = km.array([q for q, _ in terms])
     idxs = [i for _, i in terms]
     low = min(idxs)
@@ -69,7 +86,7 @@ def _add_row_pool(
         scratch[:width],
         target[low:],
         subtract=subtract,
-        mode=mode,
+        mode="cuccaro" if mode == "ctrl_cuccaro" else mode,
         extra_clean=scratch[width:],
     )
     bld.del_and(control, sources, products)
@@ -300,12 +317,13 @@ def build_invsqrt_2stage_circuit(
 
     # r1 = c1 - T(c2 * delta)
     sh1 = (wc[2] + b + del_b) - wc[1]
-    scr1 = bld.alloc_qubits(w2)
+    scr1 = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(w2)
     for m in range(1, del_b + 1):
         pos = del_b - m
         terms = [(c2[k], k + pos - sh1) for k in range(w2) if 0 <= k + pos - sh1 < w1]
         _add_row_pool(bld, delta_qubits[m - 1], terms, c1, scr1, subtract=True, mode=mode)
-    bld.free(scr1)
+    if mode != "ctrl_cuccaro":
+        bld.free(scr1)
 
     # Free c2 via HMR del_lookup BEFORE allocating acc!
     bld.del_lookup(table=t2, address=seg_addr, target=c2)
@@ -314,34 +332,37 @@ def build_invsqrt_2stage_circuit(
     # acc = T(r1 * delta) (only w_acc ~ 19-20 bits!)
     sh0 = (wc[1] + b + del_b) - F0
     acc = bld.alloc_qubits(w_acc)
-    scr0 = bld.alloc_qubits(w_acc)
+    scr0 = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(w_acc)
     for m in range(1, del_b + 1):
         pos = del_b - m
         terms = [(c1[k], k + pos - sh0) for k in range(w1) if 0 <= k + pos - sh0 < w_acc]
         _add_row_pool(bld, delta_qubits[m - 1], terms, acc, scr0, subtract=False, mode=mode)
-    bld.free(scr0)
+    if mode != "ctrl_cuccaro":
+        bld.free(scr0)
 
     # Phase acc negatively (-2^(s-10) * acc)
     _phase_reg(bld, acc, s, F_s0, sign=-1, phase_mode=phase_mode, n_p=n_p)
 
     # Uncompute acc
-    scr0 = bld.alloc_qubits(w_acc)
+    scr0 = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(w_acc)
     for m in reversed(range(1, del_b + 1)):
         pos = del_b - m
         terms = [(c1[k], k + pos - sh0) for k in range(w1) if 0 <= k + pos - sh0 < w_acc]
         _add_row_pool(bld, delta_qubits[m - 1], terms, acc, scr0, subtract=True, mode=mode)
-    bld.free(scr0)
+    if mode != "ctrl_cuccaro":
+        bld.free(scr0)
     bld.free(acc)
 
     # Re-load c2, uncompute r1, del_lookup (c1, c2)
     c2 = bld.alloc_qubits(w2)
     bld.init_lookup(table=t2, address=seg_addr, target=c2)
-    scr1 = bld.alloc_qubits(w2)
+    scr1 = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(w2)
     for m in reversed(range(1, del_b + 1)):
         pos = del_b - m
         terms = [(c2[k], k + pos - sh1) for k in range(w2) if 0 <= k + pos - sh1 < w1]
         _add_row_pool(bld, delta_qubits[m - 1], terms, c1, scr1, subtract=False, mode=mode)
-    bld.free(scr1)
+    if mode != "ctrl_cuccaro":
+        bld.free(scr1)
     bld.del_lookup(table=t12, address=seg_addr, target=km.array([*c1, *c2]))
     bld.free(c2)
     bld.free(c1)

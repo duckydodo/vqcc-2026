@@ -157,6 +157,102 @@ def _add_or_sub(
 # Controlled add/sub of a row: target += (-1)^sub * control * sum(2^idx * src)
 # ---------------------------------------------------------------------------
 
+def _ctrl_cuccaro_iadd(
+    builder: km.CircuitBuilder,
+    control: km.q,
+    a: km.array,
+    b: km.array,
+    extra_clean: km.array | None = None,
+) -> None:
+    """In-place b := (b + control * a) mod 2^len(b) using 1 carry ancilla (no init_and scratch array)."""
+    m = len(a)
+    n = len(b)
+    if m == 0 or n == 0:
+        return
+    k = min(m, n)
+    if extra_clean is not None and len(extra_clean) >= 1:
+        c = extra_clean[0]
+        pool = extra_clean[1:]
+        free_c = False
+    else:
+        c = builder.alloc_qubits(1)[0]
+        pool = km.array([])
+        free_c = True
+
+    def maj(x: km.q, y: km.q, z: km.q) -> None:
+        builder.cx(z, y)
+        builder.cx(z, x)
+        builder.ccx(x, y, z)
+
+    def uma_ctrl(x: km.q, y: km.q, z: km.q) -> None:
+        builder.ccx(x, y, z)
+        builder.cx(z, x)
+        builder.cx(z, y)
+        builder.cx(z, x)
+        builder.ccx(control, x, y)
+        builder.cx(z, x)
+
+    maj(c, b[0], a[0])
+    for i in range(1, k):
+        maj(a[i - 1], b[i], a[i])
+
+    if n > k:
+        ext = n - k
+        if len(pool) >= 1:
+            top_c = pool[0]
+            rest = pool[1:]
+            free_top = False
+        else:
+            top_c = builder.alloc_qubits(1)[0]
+            rest = km.array([])
+            free_top = True
+        builder.init_and(control, a[k - 1], top_c)
+        if ext == 1:
+            builder.cx(top_c, b[k])
+        else:
+            need = ext - 1
+            if len(rest) >= need:
+                carries = rest[:need]
+                free_carries = False
+            else:
+                extra_alloc = builder.alloc_qubits(need - len(rest))
+                carries = km.array([*rest, *extra_alloc])
+                free_carries = True
+            builder.init_and(top_c, b[k], carries[0])
+            for j in range(1, need):
+                builder.init_and(carries[j - 1], b[k + j], carries[j])
+            builder.cx(carries[need - 1], b[n - 1])
+            for j in range(need - 1, 0, -1):
+                builder.del_and(carries[j - 1], b[k + j], carries[j])
+                builder.cx(carries[j - 1], b[k + j])
+            builder.del_and(top_c, b[k], carries[0])
+            builder.cx(top_c, b[k])
+            if free_carries:
+                builder.free(extra_alloc)
+        builder.del_and(control, a[k - 1], top_c)
+        if free_top:
+            builder.free(top_c)
+
+    for i in range(k - 1, 0, -1):
+        uma_ctrl(a[i - 1], b[i], a[i])
+    uma_ctrl(c, b[0], a[0])
+    if free_c:
+        builder.free(c)
+
+
+def _ctrl_cuccaro_isub(
+    builder: km.CircuitBuilder,
+    control: km.q,
+    a: km.array,
+    b: km.array,
+    extra_clean: km.array | None = None,
+) -> None:
+    """In-place b := (b - control * a) mod 2^len(b) via bitwise complement trick."""
+    builder.x(b)
+    _ctrl_cuccaro_iadd(builder, control, a, b, extra_clean=extra_clean)
+    builder.x(b)
+
+
 def _add_row_compact(
     builder: km.CircuitBuilder,
     control: km.q,
@@ -170,6 +266,20 @@ def _add_row_compact(
     """Compute target +/-= control * (sources aligned at target indices)."""
     if not terms:
         return
+    if mode == "ctrl_cuccaro":
+        # Requires contiguous indices from low to high (if gap exists, skip or use clean 0?
+        # Here Horner terms are always contiguous [low..high] with no gaps!).
+        idxs = [i for _, i in terms]
+        low = min(idxs)
+        high = max(idxs)
+        if len(idxs) == high - low + 1:
+            ordered = [q for q, _ in sorted(terms, key=lambda pair: pair[1])]
+            src_arr = km.array(ordered)
+            if subtract:
+                _ctrl_cuccaro_isub(builder, control, src_arr, target[low:], extra_clean=scratch)
+            else:
+                _ctrl_cuccaro_iadd(builder, control, src_arr, target[low:], extra_clean=scratch)
+            return
     sources = km.array([q for q, _ in terms])
     idxs = [i for _, i in terms]
     low = min(idxs)
@@ -182,7 +292,7 @@ def _add_row_compact(
         scratch[:width],
         target[low:],
         subtract=subtract,
-        mode=mode,
+        mode="cuccaro" if mode == "ctrl_cuccaro" else mode,
         extra_clean=scratch[width:],
     )
     builder.del_and(control, sources, products)
@@ -313,9 +423,10 @@ def build_invsqrt_poly_circuit(
         c2 = bld.alloc_qubits(max_bits[2])
         bld.init_lookup(table=tbl_c12, address=seg_addr, target=km.array([*c1, *c2]))
 
-        scr = bld.alloc_qubits(max_bits[2])
+        scr = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(max_bits[2])
         _horner_step(1, c1, c2, scr, inverse=False)
-        bld.free(scr)
+        if mode != "ctrl_cuccaro":
+            bld.free(scr)
 
         bld.del_lookup(table=tbl_c2, address=seg_addr, target=c2)
         bld.free(c2)
@@ -324,9 +435,10 @@ def build_invsqrt_poly_circuit(
         c0 = bld.alloc_qubits(max_bits[0])
         bld.init_lookup(table=tbl_c0, address=seg_addr, target=c0)
 
-        scr = bld.alloc_qubits(max_bits[1])
+        scr = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(max_bits[1])
         _horner_step(0, c0, c1, scr, inverse=False)
-        bld.free(scr)
+        if mode != "ctrl_cuccaro":
+            bld.free(scr)
 
         # Stage 4: Barrel-shift phase kickback (y = c0)
         y_hi = bld.alloc_qubits(n_p)
@@ -344,9 +456,10 @@ def build_invsqrt_poly_circuit(
         bld.free(y_hi)
 
         # Reverse Stage 5
-        scr = bld.alloc_qubits(max_bits[1])
+        scr = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(max_bits[1])
         _horner_step(0, c0, c1, scr, inverse=True)
-        bld.free(scr)
+        if mode != "ctrl_cuccaro":
+            bld.free(scr)
 
         bld.del_lookup(table=tbl_c0, address=seg_addr, target=c0)
         bld.free(c0)
@@ -354,9 +467,10 @@ def build_invsqrt_poly_circuit(
         c2 = bld.alloc_qubits(max_bits[2])
         bld.init_lookup(table=tbl_c2, address=seg_addr, target=c2)
 
-        scr = bld.alloc_qubits(max_bits[2])
+        scr = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(max_bits[2])
         _horner_step(1, c1, c2, scr, inverse=True)
-        bld.free(scr)
+        if mode != "ctrl_cuccaro":
+            bld.free(scr)
 
         bld.del_lookup(table=tbl_c12, address=seg_addr, target=km.array([*c1, *c2]))
         bld.free(c2)
@@ -369,10 +483,11 @@ def build_invsqrt_poly_circuit(
         bld.init_lookup(table=packed, address=seg_addr, target=all_coefs)
 
         max_mult_w = max(max_bits[1:])
-        scr = bld.alloc_qubits(max_mult_w)
+        scr = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(max_mult_w)
         for j in range(d - 1, -1, -1):
             _horner_step(j, coef_regs[j], coef_regs[j + 1], scr, inverse=False)
-        bld.free(scr)
+        if mode != "ctrl_cuccaro":
+            bld.free(scr)
 
         y_hi = bld.alloc_qubits(n_p)
         virtual_v = km.array([*coef_regs[0], *y_hi])
@@ -388,10 +503,11 @@ def build_invsqrt_poly_circuit(
             bld.right_rotate(virtual_v, 1 << j, control=s[j])
         bld.free(y_hi)
 
-        scr = bld.alloc_qubits(max_mult_w)
+        scr = km.array([]) if mode == "ctrl_cuccaro" else bld.alloc_qubits(max_mult_w)
         for j in range(d):
             _horner_step(j, coef_regs[j], coef_regs[j + 1], scr, inverse=True)
-        bld.free(scr)
+        if mode != "ctrl_cuccaro":
+            bld.free(scr)
 
         bld.del_lookup(table=packed, address=seg_addr, target=all_coefs)
         for reg in coef_regs:
