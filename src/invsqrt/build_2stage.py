@@ -377,6 +377,7 @@ def build_invsqrt_2stage_circuit(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preset", choices=("best",), default=None, help="Use verified best preset (d2b6_29_22_15 + passes + fuzz).")
     parser.add_argument("--out", default="data/invsqrt_2stage.kmb")
     parser.add_argument("--seg-bits", type=int, default=7)
     parser.add_argument("--delta-bits", type=int, default=13)
@@ -388,6 +389,16 @@ def main() -> int:
     parser.add_argument("--optimize-passes", action="store_true")
     parser.add_argument("--verify-proxy", action="store_true")
     args = parser.parse_args()
+
+    if args.preset == "best":
+        args.seg_bits = 6
+        args.delta_bits = 14
+        args.coef_bits = "29,22,15"
+        args.bias_c0 = 0
+        args.bias_c1 = 0
+        args.mode = "cuccaro"
+        args.phase_mode = "barrel"
+        args.optimize_passes = True
 
     wc = tuple(int(v) for v in args.coef_bits.split(","))
     cfg = PolyConfig(degree=2, seg_bits=args.seg_bits, delta_bits=args.delta_bits, coef_bits=wc)
