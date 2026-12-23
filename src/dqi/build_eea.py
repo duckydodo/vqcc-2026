@@ -1284,7 +1284,9 @@ def main() -> int:
     stats = circuit.operation_statistics()
     print(f"Built in {dt:.2f}s: Q={circuit.num_qubits}, stats={stats}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    circuit.to_file(str(args.out))
+    out_path = Path(args.out)
+    fmt = "kmx" if out_path.suffix.lower() == ".kmx" else "kmb"
+    circuit.to_file(str(out_path), format=fmt)
     print(f"Saved {args.out} ({os.path.getsize(args.out) / (1024**2):.2f} MB)")
     return 0
 
