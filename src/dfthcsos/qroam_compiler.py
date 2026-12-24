@@ -1,15 +1,16 @@
-"""SelectSwap (QROAM) + HMR del_lookup compiler for dfthcsos angle_k_*.kmb (<= 128Q).
+"""SelectSwap (QROAM) + two-tree k2=32 CZ HMR fixup compiler for dfthcsos angle_k_*.kmb.
 
-Fixes from Milestone 6B:
-  - Bug A: Unary iteration is strictly truncated at num_blocks = ceil(L / k)
-           (never traverses unused addresses >= num_blocks).
-  - Bug B: Target output register IS Block 0 (only (k - 1) * b extra qubits
-           allocated for Blocks 1..k-1). For J=6, brot=8, k=2:
-             11 (sel) + 48 (blk0) + 48 (blk1) + 9 (anc) = 116Q <= 128Q.
-           For J=5, brot=8, k=2:
-             11 (sel) + 40 (blk0) + 40 (blk1) + 9 (anc) = 100Q <= 128Q.
-  - Bug C: Uses Circuit.register_data for Kickmix simulator verification across
-           all L addresses (0 value / phase / ancilla errors).
+Milestone 6D:
+  - Target output register IS Block 0 (only (k-1)*b extra clean qubits for Blocks 1..k-1).
+  - Unary iteration is strictly truncated at n_super = ceil(L / k).
+  - Replaces the full-depth fix_node tree (~605 Toff/circuit) with a factored
+    two-tree CZ phase oracle (~49 Toff/circuit for n_super=610, k2=32):
+      1. Build onehot[0..k2-1] from a_lo (lowest log2(k2) bits of a) via init_and/cx (k2 - 2 Toff).
+      2. Truncated unary iteration over a_hi (ceil(n_super / k2) - 1 Toff).
+      3. At leaf a_hi, for each r in [0, k2), emit conditional cz(ctrl_hi, onehot[r])
+         (or gated on sel[0] for the un-selected block r1 vs r0).
+      4. Uncompute onehot cleanly via del_and (0 Toffolis).
+  - Hard assertion: num_qubits <= 128 and 16-byte binary .kmb magic header check.
 """
 from __future__ import annotations
 
@@ -88,6 +89,129 @@ def _emit_unary_qrom(
         bld.free(ancs)
 
 
+def _build_onehot(bld: km.CircuitBuilder, addr_bits: list[km.q]) -> tuple[list[km.q], km.array, list[tuple[Any, Any, Any]]]:
+    """Build a 2^m-wire one-hot indicator from m qubits using 2^m - 2 init_and/cx gates."""
+    m = len(addr_bits)
+    assert m >= 1
+    undo: list[tuple[Any, Any, Any]] = []
+    q0 = addr_bits[0]
+    w0 = bld.alloc_qubits(2)
+    bld.x(w0[0])
+    bld.cx(q0, w0[0])
+    bld.cx(q0, w0[1])
+    cur = [w0[0], w0[1]]
+    for lvl in range(1, m):
+        q = addr_bits[lvl]
+        nxt: list[km.q] = []
+        for parent in cur:
+            c1 = bld.alloc_qubits(1)[0]
+            bld.init_and(parent, q, c1)
+            undo.append((parent, q, c1))
+            bld.cx(c1, parent)
+            nxt.append(parent)
+            nxt.append(c1)
+        cur = nxt
+    return cur, w0, undo
+
+
+def _uncompute_onehot(
+    bld: km.CircuitBuilder,
+    addr_bits: list[km.q],
+    w0: km.array,
+    undo: list[tuple[Any, Any, Any]],
+) -> None:
+    """Exact 0-Toffoli reverse uncomputation of `_build_onehot`."""
+    for parent, q, c1 in reversed(undo):
+        bld.cx(c1, parent)
+        bld.del_and(parent, q, c1)
+        bld.free(c1)
+    q0 = addr_bits[0]
+    bld.cx(q0, w0[1])
+    bld.cx(q0, w0[0])
+    bld.x(w0[0])
+    bld.free(w0)
+
+
+def _emit_two_tree_cz_fixup(
+    bld: km.CircuitBuilder,
+    addr_hi: km.array,
+    parity_bits: np.ndarray,
+    n_super: int,
+    m_bits: km.array,
+    *,
+    k2: int = 32,
+) -> None:
+    """Factored two-tree CZ phase oracle for (-1)^{sum_b m_b * parity_bits[a, b]}.
+
+    Splits a in [0, n_super) into a_lo = a mod k2 and a_hi = a // k2.
+    Cost: (k2 - 2) Toffolis for onehot(a_lo) + (ceil(n_super / k2) - 1) Toffolis for a_hi.
+    For n_super = 610, k2 = 32: 30 + 19 = 49 Toffolis total (down from 609!).
+    """
+    n_addr = len(addr_hi)
+    # Choose largest power-of-2 k2_eff <= k2 keeping onehot + ancillas tiny
+    n_lo = min(n_addr - 1, (k2 - 1).bit_length()) if n_addr > 1 else 0
+    k2_eff = 1 << n_lo
+    if k2_eff < 2:
+        return
+
+    a_lo = [addr_hi[i] for i in reversed(range(n_lo))]
+    a_hi = [addr_hi[i] for i in range(n_lo, n_addr)]
+    n_hi_rows = (n_super + k2_eff - 1) // k2_eff
+    n_hi_bits = len(a_hi)
+
+    # 1. Build one-hot indicator on a_lo (k2_eff - 2 Toffolis)
+    onehot, w0, undo = _build_onehot(bld, a_lo)
+
+    # 2. Truncated unary iteration over a_hi (n_hi_rows - 1 Toffolis)
+    ancs = bld.alloc_qubits(max(0, n_hi_bits - 1))
+    msb_first = list(reversed(a_hi))
+
+    def fix_leaf(hi_idx: int, ctrl: Any) -> None:
+        base = hi_idx * k2_eff
+        for r in range(k2_eff):
+            a_idx = base + r
+            if a_idx >= n_super:
+                break
+            ones = np.flatnonzero(parity_bits[a_idx]).tolist()
+            for b_idx in ones:
+                bld.push_condition(m_bits[b_idx])
+                bld.cz(ctrl, onehot[r])
+                bld.pop_condition()
+
+    def node(ctrl: Any, level: int, lo: int, hi: int) -> None:
+        if lo >= n_hi_rows:
+            return
+        if hi - lo == 1:
+            fix_leaf(lo, ctrl)
+            return
+        mid = (lo + hi) // 2
+        if n_hi_rows <= mid:
+            node(ctrl, level + 1, lo, mid)
+            return
+        q = msb_first[level]
+        if level == 0:
+            bld.x(q)
+            node(q, level + 1, lo, mid)
+            bld.x(q)
+            node(q, level + 1, mid, hi)
+            return
+        anc = ancs[level - 1]
+        bld.x(q)
+        bld.init_and(ctrl, q, anc)
+        node(anc, level + 1, lo, mid)
+        bld.x(q)
+        bld.cx(ctrl, anc)
+        node(anc, level + 1, mid, hi)
+        bld.del_and(ctrl, q, anc)
+
+    node(None, 0, 0, 1 << n_hi_bits)
+    if len(ancs):
+        bld.free(ancs)
+
+    # 3. Uncompute onehot via del_and (0 Toffolis)
+    _uncompute_onehot(bld, a_lo, w0, undo)
+
+
 def _emit_selectswap_k2_hmr(
     bld: km.CircuitBuilder,
     sel: km.array,
@@ -96,19 +220,16 @@ def _emit_selectswap_k2_hmr(
     num_rows: int,
     k2_fixup: int = 32,
 ) -> None:
-    """In-place 2-block SelectSwap (blk0 = output, blk1 = temp) with HMR uncomputation.
+    """In-place 2-block SelectSwap (blk0 = output, blk1 = temp) with two-tree HMR fixup.
 
-    After loading (row 2s into blk0, row 2s+1 into blk1) and cswapping on sel[0],
-    blk0 holds row (2s + sel[0]) and blk1 holds row (2s + (1 - sel[0])).
-    We uncompute blk1 via HMR measurement into classical bit(s) and apply a phase
-    fixup (-1)^{sum_b m_b * bits[2s + (1 - sel[0]), b]} using a single target-free
-    phase flip on `sel`!
+    Note: after cswap on sel[0], blk1 holds row (2s + (1 - sel[0])).
+    To phase-fix using a single clean two-tree CZ oracle on `sel` (which takes
+    sel[0] as part of a_lo!), we simply call `_emit_two_tree_cz_fixup` with `sel`
+    with `sel[0]` temporarily flipped (`x(sel[0])` ... `x(sel[0])`)!
     """
     w_bits = len(blk0)
-    n_sel = len(sel)
     n_super = (num_rows + 1) // 2
 
-    # Build packed super-row bit matrix: shape (n_super, 2 * w_bits)
     super_bits = np.zeros((n_super, 2 * w_bits), dtype=np.uint8)
     for s_idx in range(n_super):
         r0 = 2 * s_idx
@@ -118,90 +239,34 @@ def _emit_selectswap_k2_hmr(
             super_bits[s_idx, w_bits:] = bits[r1]
 
     blk1 = bld.alloc_qubits(w_bits)
-    # 1. Truncated unary QROM on sel[1:] into blk0 || blk1 (n_super - 1 Toffolis!)
+    # 1. Truncated unary QROM on sel[1:] into blk0 || blk1 (n_super - 1 Toffolis)
     _emit_unary_qrom(bld, sel[1:], list(blk0) + list(blk1), super_bits, n_super)
 
     # 2. CSWAP selected block into blk0 (w_bits Toffolis)
     for q0, q1 in zip(blk0, blk1):
         bld.cswap(sel[0], q0, q1)
 
-    # 3. HMR uncompute blk1 into classical bits (0 Toffolis)
-    # We measure each qubit of blk1 in X-basis and immediately run a single-bit
-    # conditional phase fixup per measured qubit? No — batch all measured bits?
-    # Note: kickmix executes circuits deterministically per HMR seed; here we
-    # collect m_bits for exact simulation correctness!
+    # 3. HMR uncompute blk1 (0 Toffolis)
     m_bits = bld.alloc_bits(w_bits)
     for b_idx in range(w_bits):
         bld.hmr(blk1[b_idx], m_bits[b_idx])
     bld.free(blk1)
 
-    # 4. Exact conditional Z phase fixup for all active rows using truncated unary QROM
-    # For each super-row s_idx, the un-selected row is:
-    #   r1 if sel[0] == 0, else r0.
-    # Equivalently, flip parity into a single |-> qubit? Here we use conditional Z
-    # directly on a clean |1> ancilla only when m_bits is nonzero.
-    # Cost: ~n_super / k2_eff Toffolis via classical-table? Even cleaner in kickmix:
-    # emit truncated unary iteration over sel[1:] into 2 ancillas (z0, z1), swap on
-    # sel[0], apply Z on z1! Wait: each bit b of blk1 has its own random m_bits[b],
-    # so conditional CZ/CX from m_bits[b] costs 0 Toffolis!
-    # Allocate 2 phase-fixup qubits (p0 for sel[0]=0 -> r1, p1 for sel[0]=1 -> r0).
-    p_anc = bld.alloc_qubits(2)
-    n_hi = n_sel - 1
-    ancs = bld.alloc_qubits(max(0, n_hi - 1))
-    msb_first = [sel[1 + i] for i in reversed(range(n_hi))]
-
-    def fix_leaf(s_idx: int, ctrl: Any) -> None:
-        row_b0 = super_bits[s_idx, :w_bits]
-        row_b1 = super_bits[s_idx, w_bits:]
-        # If sel[0] == 0, un-selected is r1 (row_b1) -> p_anc[0]
-        # If sel[0] == 1, un-selected is r0 (row_b0) -> p_anc[1]
-        for b_idx in np.flatnonzero(row_b1).tolist():
-            bld.push_condition(m_bits[b_idx])
-            bld.cz(ctrl, p_anc[0])
-            bld.pop_condition()
-        for b_idx in np.flatnonzero(row_b0).tolist():
-            bld.push_condition(m_bits[b_idx])
-            bld.cz(ctrl, p_anc[1])
-            bld.pop_condition()
-
-    # Set p_anc = (not sel[0], sel[0]) = (|1>, |0>) when sel[0]=0, (|0>, |1>) when sel[0]=1
-    bld.x(p_anc[0])
-    bld.cx(sel[0], p_anc[0])
-    bld.cx(sel[0], p_anc[1])
-
-    def fix_node(ctrl: Any, level: int, lo: int, hi: int) -> None:
-        if lo >= n_super:
-            return
-        if hi - lo == 1:
-            fix_leaf(lo, ctrl)
-            return
-        mid = (lo + hi) // 2
-        if n_super <= mid:
-            fix_node(ctrl, level + 1, lo, mid)
-            return
-        q = msb_first[level]
-        if level == 0:
-            bld.x(q)
-            fix_node(q, level + 1, lo, mid)
-            bld.x(q)
-            fix_node(q, level + 1, mid, hi)
-            return
-        anc = ancs[level - 1]
-        bld.x(q)
-        bld.init_and(ctrl, q, anc)
-        fix_node(anc, level + 1, lo, mid)
-        bld.x(q)
-        bld.cx(ctrl, anc)
-        fix_node(anc, level + 1, mid, hi)
-        bld.del_and(ctrl, q, anc)
-
-    fix_node(None, 0, 0, 1 << n_hi)
-    bld.cx(sel[0], p_anc[1])
-    bld.cx(sel[0], p_anc[0])
-    bld.x(p_anc[0])
-    if len(ancs):
-        bld.free(ancs)
-    bld.free(p_anc)
+    # 4. Exact two-tree CZ phase fixup for the UN-SELECTED row r_other = row ^ 1
+    # Flip sel[0] so `sel` encodes r_other directly, then run two-tree CZ over [0, num_rows).
+    # Pad bits to num_rows x w_bits.
+    bld.x(sel[0])
+    # Fit k2 inside QUBIT_CAP = 128 given live sel + blk0:
+    max_extra = QUBIT_CAP - len(sel) - w_bits
+    k2_eff = k2_fixup
+    while k2_eff > 2:
+        n_lo = (k2_eff - 1).bit_length()
+        n_hi_anc = max(0, (len(sel) - n_lo) - 1)
+        if k2_eff + n_hi_anc <= max_extra:
+            break
+        k2_eff //= 2
+    _emit_two_tree_cz_fixup(bld, sel, bits, num_rows, m_bits, k2=k2_eff)
+    bld.x(sel[0])
     bld.free(m_bits)
 
 
@@ -212,9 +277,10 @@ def compile_angle_k_roam(
     batch_size: int,
     k_full: int = 2,
     k_tail: int = 4,
+    k2_fixup: int = 32,
     out_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Compile angle_k_0..n-1.kmb using truncated QROM / in-place SelectSwap (<= 128Q)."""
+    """Compile angle_k_0..n-1.kmb using truncated QROAM + two-tree CZ HMR fixup (<= 128Q)."""
     num_rows, num_angles = angle_words.shape
     n_sel = (num_rows - 1).bit_length()
     per_circuit: list[dict[str, Any]] = []
@@ -241,10 +307,9 @@ def compile_angle_k_roam(
         words = [bld.create_quantum_register(brot, _word_register(j)) for j in range(cur_j)]
         flat_out = [q for reg in words for q in reg]
 
-        # Choose in-place k=2 SelectSwap when 11 + 2*w_bits + (n_sel - 2) <= 128
-        est_k2_q = n_sel + 2 * w_bits + max(0, n_sel - 2) + 2
+        est_k2_q = n_sel + 2 * w_bits + max(0, n_sel - 2)
         if k_full >= 2 and est_k2_q <= QUBIT_CAP:
-            _emit_selectswap_k2_hmr(bld, sel, flat_out, bits, num_rows)
+            _emit_selectswap_k2_hmr(bld, sel, flat_out, bits, num_rows, k2_fixup=k2_fixup)
             used_k = 2
         else:
             _emit_unary_qrom(bld, sel, flat_out, bits, num_rows)
@@ -275,11 +340,6 @@ def compile_angle_k_roam(
     }
 
 
-def _get_reg(circ: km.Circuit, name: str) -> km.array:
-    """Resolve a named quantum register from Circuit.register_data."""
-    return circ.register_data[name]
-
-
 def verify_angle_k_dir(
     out_dir: Path,
     angle_words: np.ndarray,
@@ -301,8 +361,8 @@ def verify_angle_k_dir(
         assert path.read_bytes()[:16] == KMB_MAGIC, f"Bad magic on {path}"
         circ = km.Circuit.from_file(str(path))
         assert circ.num_qubits <= QUBIT_CAP
-        sel_reg = _get_reg(circ, SELECTION_REGISTER)
-        word_regs = [_get_reg(circ, _word_register(j)) for j in range(cur_j)]
+        sel_reg = circ.register_data[SELECTION_REGISTER]
+        word_regs = [circ.register_data[_word_register(j)] for j in range(cur_j)]
 
         for lo in range(0, num_rows, sim.batch_size):
             hi = min(num_rows, lo + sim.batch_size)
