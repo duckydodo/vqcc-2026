@@ -277,13 +277,7 @@ def compile_angle_k_roam(
 
 def _get_reg(circ: km.Circuit, name: str) -> km.array:
     """Resolve a named quantum register from Circuit.register_data."""
-    reg_data = circ.register_data
-    for r_id, r_info in enumerate(reg_data) if isinstance(reg_data, list) else reg_data.items():
-        if isinstance(r_info, dict) and r_info.get("name") == name:
-            return km.array([km.q(q) for q in r_info["qubits"]])
-        if hasattr(r_info, "name") and r_info.name == name:
-            return km.array([km.q(q) for q in r_info.qubits])
-    raise KeyError(f"Register {name!r} not found in circuit")
+    return circ.register_data[name]
 
 
 def verify_angle_k_dir(
